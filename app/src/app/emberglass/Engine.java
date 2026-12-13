@@ -277,10 +277,11 @@ final class Engine implements Web.Commands {
                 th.denoise = Math.max(0, Math.min(3, Integer.parseInt(v)));
                 save("denoise", String.valueOf(th.denoise));
                 break;
-            case "rotate": {   // 90 degrees more, for the way the phone is held right now
-                int r = th.displayRot & 3;
-                th.rotFor[r] = (th.rotFor[r] + 1) & 3;
-                save("rot" + r, String.valueOf(th.rotFor[r]));
+            case "rotate": {   // 90 degrees more, linked across all four phone orientations
+                for (int i = 0; i < 4; i++) {
+                    th.rotFor[i] = (th.rotFor[i] + 1) & 3;
+                    save("rot" + i, String.valueOf(th.rotFor[i]));
+                }
                 break;
             }
             case "mirror":
@@ -451,7 +452,7 @@ final class Engine implements Web.Commands {
     private SharedPreferences prefs;
     volatile boolean keepScreenOn = true, remoteControl = true;
     volatile String webPin = "";
-    static final String[] SETTINGS = {"palette", "denoise", "rot0", "rot1", "rot2", "rot3", "mirror", "equalize", "markMax", "markMin", "markCenter", "markSpot",
+    static final String[] SETTINGS = {"palette", "denoise", "rot0", "rot1", "rot2", "rot3", "mirror", "dustFix", "equalize", "markMax", "markMin", "markCenter", "markSpot",
             "scaleBar", "fahrenheit", "alarmOn", "alarmC", "rangeLock", "rangeLo", "rangeHi", "keepScreenOn",
             "remoteControl", "webPin", "emissivity", "reflectedC", "ambientC", "distanceM", "logInterval", "snapshotMin",
             "buildingOn", "airC", "rh", "outC", "elecOn", "elecRef", "rateAlarm", "backgroundStream", "recordRaw"};
@@ -496,6 +497,7 @@ final class Engine implements Web.Commands {
                 th.rotFor[k.charAt(3) - '0'] = Integer.parseInt(v) & 3;
                 break;
             case "mirror": th.mirror = on(v); break;
+            case "dustFix": th.dustFix = on(v); break;
             case "equalize": th.equalize = on(v); break;
             case "markMax": th.markMax = on(v); break;
             case "markMin": th.markMin = on(v); break;

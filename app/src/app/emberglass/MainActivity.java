@@ -31,9 +31,9 @@ import java.util.Locale;
 
 /** The phone UI. All state lives in {@link Engine}, which outlives this activity while monitoring. */
 public class MainActivity extends Activity {
-    // Arcade theme (same tokens as the web page, converted from OKLCH)
-    static final int PAPER = 0xff0f0415, PAPER_2 = 0xff190d20, SCREEN = 0xff000001, INK = 0xfff2ecf5,
-            MUTED = 0xffa79dac, RULE = 0xff41304b, EMBER = 0xfff85200, ACID = 0xffd5e51b;
+    // Clean dark slate theme (modern, crisp contrast)
+    static final int PAPER = 0xff0d1117, PAPER_2 = 0xff1c2128, SCREEN = 0xff000000, INK = 0xfff0f6fc,
+            MUTED = 0xff8b949e, RULE = 0xff30363d, EMBER = 0xffff6b35, ACID = 0xff58a6ff;
     /** Trend series colors: validated categorical palette (dataviz reference, dark), fixed order. */
     static final int[] SERIES = {0xffd95926, 0xff3987e5, 0xff199e70, 0xffc98500, 0xffd55181, 0xff0ca30c, 0xff9085e9, 0xffe66767};
 
@@ -158,7 +158,6 @@ public class MainActivity extends Activity {
         if (settingsDialog != null) settingsDialog.dismiss();
         if (batteryDialog != null) batteryDialog.dismiss();
         settingsDialog = batteryDialog = null;
-        if (shutter != null) { shutter.release(); shutter = null; }
         if (Debug.activity == this) { Debug.activity = null; Debug.ui = null; }
         // leaving the app stops everything, unless a monitoring session is running
         if (isFinishing() && !e.monitor.active() && !e.backgroundStream) e.shutdown();
@@ -195,8 +194,8 @@ public class MainActivity extends Activity {
 
     private void buildUi() {
         if (display == null) {
-            display = Typeface.createFromAsset(getAssets(), "fonts/bungee.ttf");
-            figures = Typeface.createFromAsset(getAssets(), "fonts/silkscreen.ttf");
+            display = Typeface.create("sans-serif-medium", Typeface.BOLD);
+            figures = Typeface.create("sans-serif-medium", Typeface.BOLD);
         }
         landscape = getResources().getConfiguration().orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
         th.displayRot = getWindowManager().getDefaultDisplay().getRotation();   // each orientation keeps its own image rotation
@@ -610,13 +609,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    private android.media.MediaActionSound shutter;
-
-    /** The system camera sounds (shutter, start and stop recording). */
-    private void sound(int which) {
-        if (shutter == null) { shutter = new android.media.MediaActionSound(); shutter.load(android.media.MediaActionSound.SHUTTER_CLICK); }
-        shutter.play(which);
-    }
+    /** Silent shutter: visual flash only, no obnoxious system shutter/record sound. */
+    private void sound(int which) { }
 
     private void toast(String text) {
         // called from worker threads that can outlive the activity: no activity reference in the toast
@@ -706,27 +700,21 @@ public class MainActivity extends Activity {
         return v;
     }
 
-    /** Press surface: square, 2dp ink border, hard acid offset shadow; pressed slams onto the shadow. */
+    /** Clean rounded surface with subtle hairline border and soft press highlight. */
     private Drawable press(boolean filled) {
         StateListDrawable s = new StateListDrawable();
-        s.addState(new int[]{android.R.attr.state_pressed}, pressLayers(filled, dp(3)));
-        s.addState(new int[]{}, pressLayers(filled, 0));
+        s.addState(new int[]{android.R.attr.state_pressed}, pressLayers(filled, true));
+        s.addState(new int[]{}, pressLayers(filled, false));
         return s;
     }
 
-    private Drawable pressLayers(boolean filled, int shift) {
-        int off = dp(4);
-        GradientDrawable shadow = new GradientDrawable();
-        shadow.setColor(ACID);
-        shadow.setCornerRadius(dp(4));
+    private Drawable pressLayers(boolean filled, boolean pressed) {
         GradientDrawable face = new GradientDrawable();
-        face.setColor(filled ? EMBER : PAPER_2);
-        face.setStroke(dp(2), INK);
-        face.setCornerRadius(dp(4));
-        LayerDrawable l = new LayerDrawable(new Drawable[]{shadow, face});
-        l.setLayerInset(0, off, off, 0, 0);
-        l.setLayerInset(1, shift, shift, off - shift, off - shift);
-        return l;
+        if (filled) face.setColor(pressed ? 0xffe05a28 : EMBER);
+        else face.setColor(pressed ? 0xff282f39 : PAPER_2);
+        face.setStroke(dp(1), filled ? EMBER : RULE);
+        face.setCornerRadius(dp(10));
+        return face;
     }
 
     private TextView text(int sp, int color) {
@@ -856,6 +844,7 @@ public class MainActivity extends Activity {
         toggle(list, tr(R.string.set_scale_bar), "scaleBar", th.scaleBar);
         toggle(list, tr(R.string.set_equalize), "equalize", th.equalize);
         toggle(list, tr(R.string.set_mirror), "mirror", th.mirror);
+        toggle(list, "Lens dust spot fix", "dustFix", th.dustFix);
         Button clear = new Button(this);
         clear.setText(tr(R.string.set_clear_areas));
         clear.setAllCaps(false);

@@ -113,14 +113,17 @@ final class Thermal {
     // building diagnostics: indoor air, its humidity, outdoor air
     volatile boolean buildingOn = false;
     volatile float airC = 20, rh = 50, outC = 0;
-    static final int CONDENSATION_COLOR = 0xff1f8bff, MOLD_COLOR = 0xffff4fd0;
-    volatile float dewC, moldC, fRsiMin = Float.NaN, fRsiReq = Float.NaN;
-    /** Share of the image (0..1) at or below the dew point and the mold limit. */
-    volatile float dewShare, moldShare;
+    static final int CONDENSATION_COLOR = 0xff3d8bff, MOLD_COLOR = 0xfff06abb, WATCH_COLOR = 0xff39c7a0;
+    volatile float dewC, moldC, watchC, fRsiMin = Float.NaN, fRsiReq = Float.NaN;
+    /** Share of the image (0..1) at or below the dew point, the mold limit and the 70% limit. */
+    volatile float dewShare, moldShare, watchShare;
+    /** Surface RH at the coldest point and at the spot, and coldest point minus dew point; NaN until a frame is analysed. */
+    volatile float coldRh = Float.NaN, dewMargin = Float.NaN, spotRh = Float.NaN;
     volatile boolean envelopeValid;
 
     // electrical inspection: rise of each area over area 1 (similar component) or over ambient air
     volatile boolean elecOn = false, elecVsAmbient = false;
+    volatile float loadPct = 100;   // load of the component while measured, for the full-load estimate
 
     // rate-of-rise alarm on the scene max, C per minute (0 = off)
     volatile float rateAlarm = 0;
@@ -134,7 +137,7 @@ final class Thermal {
 
     /** Measurement regions in image pixels {x, y, w, h}; a 1x1 region is a point. */
     final java.util.List<int[]> regions = new java.util.concurrent.CopyOnWriteArrayList<>();
-    /** Per region {min, max, avg}, same order as regions. */
+    /** Per region {min, max, avg, fRsi, dT, severity, surface RH at min, dT at full load}, same order as regions. */
     volatile float[][] regionStats = new float[0][];
 
     void addRegion(int x, int y, int w, int h) {
@@ -160,8 +163,13 @@ final class Thermal {
     private final ByteBuffer work = ByteBuffer.allocateDirect(W * H * 2 * 2).order(ByteOrder.LITTLE_ENDIAN);
     private boolean hasPending;
     private Thread worker;
+    /** When the last frame arrived (nanoTime), 0 before the first. */
+    long lastFrameNs() { return camLastNs; }
+
+    /** Hold: new camera frames are ignored and the held one can still be measured, recolored and saved. */
+    volatile boolean frozen;
     volatile float camFps;   // frames arriving from the camera
-    private long camLastNs;
+    private volatile long camLastNs;
 
     /** Called by the USB reader (or the replay) for every frame; never blocks on processing. */
     void submit(ByteBuffer frame) {
@@ -233,7 +241,9 @@ final class Thermal {
     volatile float min, max, center, spot;
     volatile int minI, maxI;
     volatile float fps;
-    volatile boolean alarm;   // max >= alarmC while the alarm is on
+    volatile boolean alarm;   // max over alarmC while that alarm is on, or rising too fast
+    volatile boolean over;    // the first of the two
+    volatile Runnable onAlarm;   // called on the processing thread when an alarm starts
     volatile Bitmap bitmap;
     volatile byte[] jpeg;
     final Object frameLock = new Object();
@@ -243,8 +253,6 @@ final class Thermal {
     private final float[] ff = new float[W * H];
     private final double[] ffSum = new double[W * H];
     private final int[] px = new int[W * H];
-    private final int[][] luts = {lut(IRON), lut(RAINBOW), lut(new int[]{0x000000, 0xffffff}), lut(new int[]{0xffffff, 0x000000}),
-            lut(LAVA), lut(ARCTIC), lut(MEDICAL), redHot()};
     private float lo = Float.NaN, hi;   // processing thread only; resetStream() asks via streamReset
     private long lastNs;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -252,14 +260,17 @@ final class Thermal {
     // flat-field requests are applied by the processing thread, which owns ffSum and ff
     private volatile int ffRequest;   // 1 = start, 2 = clear
 
-    void startFlatField() { ffRequest = 1; }
+    void startFlatField() {
+        frozen = false;   // it averages 32 live frames, not 32 times the held one
+        ffRequest = 1;
+    }
 
     void clearFlatField() { ffRequest = 2; }
 
     void onFrame(ByteBuffer frame) {
         ShortBuffer s = frame.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
         s.position(W * H);   // bottom half
-        synchronized (frameLock) {
+        if (!frozen) synchronized (frameLock) {
             s.get(raw);
         }
 
@@ -278,7 +289,7 @@ final class Thermal {
         warming = flat;
         if (flat) return;
 
-        if (streamReset) { streamReset = false; lo = Float.NaN; eqReady = false; }
+        if (streamReset) { streamReset = false; lo = Float.NaN; eqReady = false; rateN = 0; }
         float a = new float[]{0f, 0.3f, 0.5f, 0.7f}[Math.max(0, Math.min(3, denoise))];
         boolean reset = Float.isNaN(lo);
         boolean fixDust = dustFix;
@@ -299,12 +310,7 @@ final class Thermal {
         }
         if (flatFieldLeft > 0) {
             for (int i = 0; i < t.length; i++) ffSum[i] += t[i];
-            if (--flatFieldLeft == 0) {
-                double mean = 0;
-                for (double v : ffSum) mean += v;
-                mean /= ffSum.length;
-                for (int i = 0; i < ff.length; i++) ff[i] = (float) (ffSum[i] / 32 - mean);
-            }
+            if (--flatFieldLeft == 0) Pro.flatField(ffSum, 32, ff);
         }
 
         float mn = Float.MAX_VALUE, mx = -Float.MAX_VALUE;
@@ -315,8 +321,13 @@ final class Thermal {
             if (v > mx) { mx = v; mxI = i; }
         }
         min = mn; max = mx; minI = mnI; maxI = mxI;
-        updateRate(mx);
-        alarm = (alarmOn && mx >= alarmC) || rateHigh;
+        if (!frozen) updateRate(mx);
+        // half a degree of hysteresis: noise around the threshold is one alarm, not dozens
+        boolean was = alarm;
+        over = alarmOn && mx >= alarmC - (over ? 0.5f : 0);
+        alarm = over || rateHigh;
+        Runnable raised = onAlarm;
+        if (alarm && !was && raised != null) raised.run();
         // snapshot: the UI/web threads may add or remove regions meanwhile (size() + iteration could disagree
         // and leave null entries that analyse() and the UIs would trip over)
         int[][] regs = regions.toArray(new int[0][]);
@@ -332,13 +343,13 @@ final class Thermal {
                     if (v > rmx) rmx = v;
                     sum += v;
                 }
-            rs[ri++] = new float[]{rmn, rmx, (float) (sum / (r[2] * r[3])), Float.NaN, Float.NaN, -1};
+            rs[ri++] = new float[]{rmn, rmx, (float) (sum / (r[2] * r[3])), Float.NaN, Float.NaN, -1, Float.NaN, Float.NaN};
         }
+        int si = spotY * W + spotX;
+        spot = t[si] - ff[si];
         analyse(rs, mn, mx);
         regionStats = rs;
         center = t[(H / 2) * W + W / 2] - ff[(H / 2) * W + W / 2];
-        int si = spotY * W + spotX;
-        spot = t[si] - ff[si];
 
         // smoothed color range avoids flicker
         if (rangeLock) { lo = rangeLo; hi = Math.max(rangeHi, rangeLo + 0.5f); }
@@ -385,15 +396,19 @@ final class Thermal {
 
     volatile long published;
 
+    /** Texts drawn over the image, in the system language (Engine sets them): alarm, rising, condensation, mold, humid, no risk, average. */
+    volatile String[] words = {"ALARM", "RISING", "condensation", "mold risk", "humid surface (70%)", "no risk: margin over the dew point", "avg"};
+    volatile String[] severity = Pro.SEVERITY;
+
     /** Source state, for the screens: disconnected, connecting, warming or live. */
     volatile String phase = "connecting";
 
-    /** Shown over the image while there is no live picture. */
-    String notice() {
+    /** String resource shown over the image while there is no live picture, or 0. */
+    int notice() {
         switch (phase) {
-            case "disconnected": return "Camera disconnected";
-            case "connecting": return "Connecting to the camera...";
-            default: return warming || published == 0 ? "Warming up..." : null;
+            case "disconnected": return R.string.notice_disconnected;
+            case "connecting": return R.string.notice_connecting;
+            default: return warming || published == 0 ? R.string.warming_up : 0;
         }
     }
 
@@ -401,6 +416,9 @@ final class Thermal {
     void resetStream(String newPhase) {
         synchronized (frameLock) {
             phase = newPhase;
+            frozen = false;
+            alarm = over = rateHigh = false;   // no camera, no alarm
+            jpeg = null;
             warming = true;
             published = 0;
             streamReset = true;   // applied by the processing thread at its next frame, never mid-frame
@@ -410,7 +428,28 @@ final class Thermal {
         for (Runnable r : listeners) r.run();
     }
 
-    int[] lut() { return luts[palette]; }
+    int[] lut() { return buildingOn ? PLASTER : LUTS[palette]; }
+
+    /** The palette the user chose, also while the image is grey. */
+    static int[] lut(int palette) { return LUTS[palette]; }
+
+    /** A risk color over the grey image, by the given amount; the surface stays readable through it. */
+    static int zone(int grey, int color, float amount) {
+        float light = (0.72f + 0.35f * ((grey >> 8) & 255) / 255f) * amount, keep = 1 - amount;
+        int r = (int) (((grey >> 16) & 255) * keep + ((color >> 16) & 255) * light);
+        int g = (int) (((grey >> 8) & 255) * keep + ((color >> 8) & 255) * light);
+        int b = (int) ((grey & 255) * keep + (color & 255) * light);
+        return 0xff000000 | Math.min(255, r) << 16 | Math.min(255, g) << 8 | Math.min(255, b);
+    }
+
+    static final float WATCH_AMOUNT = 0.22f, RISK_AMOUNT = 0.94f;
+
+    /** Share of the image (0..1) at or above a temperature. */
+    float above(float c) {
+        int n = 0;
+        for (float v : view) if (v >= c) n++;   // read without the lock: a torn frame changes a pixel count, nothing else
+        return n / (float) view.length;
+    }
 
     /** Palette index 0..255 for a temperature, through the published contrast curve. */
     float index(float v) {
@@ -454,31 +493,45 @@ final class Thermal {
         eqReady = true;
     }
 
-    /** Building and electrical figures for the scene and each region (indexes 3 = fRsi, 4 = dT, 5 = severity). */
+    /** The limits that depend only on the air and the outdoor temperature and the humidity: valid without a frame. */
+    void updateAir() {
+        dewC = (float) Pro.dewPoint(airC, rh);
+        moldC = (float) Pro.moldLimit(airC, rh);
+        watchC = (float) Pro.watchLimit(airC, rh);
+        envelopeValid = Pro.envelopeValid(airC, outC);
+        fRsiReq = (float) Pro.fRsi(moldC, airC, outC);
+    }
+
+    /** Per-frame figures for the scene and each region (see regionStats). */
     private void analyse(float[][] rs, float mn, float mx) {
         if (buildingOn) {
-            dewC = (float) Pro.dewPoint(airC, rh);
-            moldC = (float) Pro.moldLimit(airC, rh);
-            envelopeValid = Pro.envelopeValid(airC, outC);
-            fRsiReq = (float) Pro.fRsi(moldC, airC, outC);
             fRsiMin = (float) Pro.fRsi(mn, airC, outC);
-            for (float[] r : rs) r[3] = (float) Pro.fRsi(r[0], airC, outC);   // coldest point of the area
-            int d = 0, m = 0;
-            float dc = dewC, mc = moldC;
+            coldRh = (float) Pro.surfaceRh(mn, airC, rh);
+            dewMargin = mn - dewC;
+            spotRh = (float) Pro.surfaceRh(spot, airC, rh);
+            for (float[] r : rs) {   // coldest point of the area
+                r[3] = (float) Pro.fRsi(r[0], airC, outC);
+                r[6] = (float) Pro.surfaceRh(r[0], airC, rh);
+            }
+            int d = 0, m = 0, w = 0;
+            float dc = dewC, mc = moldC, wc = watchC;
             for (int i = 0; i < t.length; i++) {
                 float v = t[i] - ff[i];
-                if (v <= mc) { m++; if (v <= dc) d++; }
+                if (v <= wc) { w++; if (v <= mc) { m++; if (v <= dc) d++; } }
             }
             dewShare = d / (float) t.length;
             moldShare = m / (float) t.length;
+            watchShare = w / (float) t.length;
         }
         if (elecOn) {
             float ref = elecVsAmbient ? airC : rs.length > 0 ? rs[0][1] : Float.NaN;
             for (int i = 0; i < rs.length; i++) {
                 if (!elecVsAmbient && i == 0) continue;   // area 1 is the reference
                 float dT = rs[i][1] - ref;
+                float full = (float) Pro.fullLoadRise(dT, loadPct);
                 rs[i][4] = dT;
-                rs[i][5] = Pro.severity(dT, elecVsAmbient);
+                rs[i][7] = full;
+                rs[i][5] = Pro.severity(full, elecVsAmbient);
             }
         }
     }
@@ -508,6 +561,10 @@ final class Thermal {
     }
 
     private final Overlay overlay = new Overlay(this);
+    // composite scratch, reused for every frame (processing thread only)
+    private final Bitmap small = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+    private final android.graphics.Matrix toImage = new android.graphics.Matrix();
+    private final Paint smooth = new Paint(Paint.FILTER_BITMAP_FLAG);
 
     /** Composite image (palette + overlays) for the web MJPEG, photos and video; scale adapts to the phone. */
     private void render() {
@@ -521,29 +578,25 @@ final class Thermal {
     private void renderComposite() {
         int[] lut = lut();
         boolean iso = alarmOn, bld = buildingOn;
-        float th = alarmC, dew = dewC, mold = moldC;
+        float th = alarmC, dew = dewC, mold = moldC, watch = watchC;
         for (int i = 0; i < px.length; i++) {
             float v = view[i];
             if (iso && v >= th) { px[i] = ALARM_COLOR; continue; }
-            if (bld && v <= dew) { px[i] = CONDENSATION_COLOR; continue; }
-            if (bld && v <= mold) { px[i] = MOLD_COLOR; continue; }
-            int k = (int) index(v);
-            px[i] = lut[k < 0 ? 0 : k > 255 ? 255 : k];
+            int k = (int) index(v), c = lut[k < 0 ? 0 : k > 255 ? 255 : k];
+            px[i] = !bld || v > watch ? c : v <= dew ? zone(c, CONDENSATION_COLOR, RISK_AMOUNT)
+                    : v <= mold ? zone(c, MOLD_COLOR, RISK_AMOUNT) : zone(c, WATCH_COLOR, WATCH_AMOUNT);
         }
-        Bitmap small = Bitmap.createBitmap(px, W, H, Bitmap.Config.ARGB_8888);
-        int q = quarter();
-        if (q != 0 || mirror) {
-            android.graphics.Matrix m = new android.graphics.Matrix();
-            if (mirror) m.postScale(-1, 1, W / 2f, H / 2f);
-            m.postRotate(90 * q);
-            Bitmap turned = Bitmap.createBitmap(small, 0, 0, W, H, m, false);
-            small.recycle();
-            small = turned;
-        }
-        int sc = SCALE, ow = outW(), oh = outH();
-        Bitmap b = Bitmap.createScaledBitmap(small, ow * sc, oh * sc, true);
-        small.recycle();
-        overlay.draw(new Canvas(b), sc, 0, 0);
+        small.setPixels(px, 0, W, 0, 0, W, H);
+        int sc = SCALE, q = quarter(), ow = q % 2 == 0 ? W : H, oh = q % 2 == 0 ? H : W;
+        Bitmap b = Bitmap.createBitmap(ow * sc, oh * sc, Bitmap.Config.ARGB_8888);
+        Canvas cv = new Canvas(b);
+        toImage.setTranslate(-W / 2f, -H / 2f);   // mirror, turn and scale in one draw
+        if (mirror) toImage.postScale(-1, 1);
+        toImage.postRotate(90 * q);
+        toImage.postScale(sc, sc);
+        toImage.postTranslate(ow * sc / 2f, oh * sc / 2f);
+        cv.drawBitmap(small, toImage, smooth);
+        overlay.draw(cv, sc, 0, 0);
         byte[] j = null;
         if (System.nanoTime() < jpegUntil) {
             ByteArrayOutputStream out = new ByteArrayOutputStream(96 * 1024);
@@ -557,20 +610,29 @@ final class Thermal {
         }
     }
 
-    String analysisLabel(float[] st) {
-        String a = "";
-        if (buildingOn && !Float.isNaN(st[3])) a += String.format(Locale.US, "  fRsi %.2f", st[3]);
-        if (elecOn && st[5] >= 0) a += "  ΔT " + delta(st[4]) + " " + Pro.SEVERITY[(int) st[5]];
+    /** Label of an area: the readings, then one line for each active analysis, so it fits the image. */
+    java.util.List<String> areaLabel(String readings, float[] st) {
+        java.util.List<String> a = new java.util.ArrayList<>();
+        a.add(readings);
+        if (buildingOn && !Float.isNaN(st[6]))
+            a.add(String.format(Locale.US, "RH %.0f%%", st[6]) + (Float.isNaN(st[3]) ? "" : String.format(Locale.US, "  fRsi %.2f", st[3])));
+        if (elecOn && st[5] >= 0) {
+            a.add("ΔT " + delta(st[4]) + (loadPct < 100 ? ", full load ~" + delta(st[7]) : ""));
+            a.add(severity[(int) st[5]]);
+        }
         return a;
     }
 
-    String fmt(float c) { return String.format(Locale.US, fahrenheit ? "%.1f°F" : "%.1f°C", fahrenheit ? c * 9 / 5 + 32 : c); }
+    /** Readings use the decimal comma where the phone does, with plain digits everywhere. */
+    static Locale locale() { return java.text.DecimalFormatSymbols.getInstance().getDecimalSeparator() == ',' ? Locale.ITALY : Locale.US; }
+
+    String fmt(float c) { return String.format(locale(), fahrenheit ? "%.1f°F" : "%.1f°C", fahrenheit ? c * 9 / 5 + 32 : c); }
 
     /** A temperature difference in the current unit (no +32 offset for Fahrenheit). */
-    String delta(float d) { return String.format(Locale.US, fahrenheit ? "%.1f°F" : "%.1f°C", fahrenheit ? d * 9 / 5 : d); }
+    String delta(float d) { return String.format(locale(), fahrenheit ? "%.1f°F" : "%.1f°C", fahrenheit ? d * 9 / 5 : d); }
 
     /** Number in the current unit, without the unit. */
-    String num(float c) { return String.format(Locale.US, "%.1f", fahrenheit ? c * 9 / 5 + 32 : c); }
+    String num(float c) { return String.format(locale(), "%.1f", fahrenheit ? c * 9 / 5 + 32 : c); }
 
     String json() { return json(new StringBuilder(2048)).toString(); }
 
@@ -591,6 +653,7 @@ final class Thermal {
                 .append(",\"outW\":").append(outW()).append(",\"outH\":").append(outH())
                 .append(",\"equalize\":").append(equalize).append(",\"flatField\":").append(flatFieldLeft > 0)
                 .append(",\"frames\":").append(frames)
+                .append(",\"frozen\":").append(frozen)
                 .append(",\"alarm\":").append(alarm).append(",\"settings\":{\"markMax\":").append(markMax)
                 .append(",\"markMin\":").append(markMin).append(",\"markCenter\":").append(markCenter)
                 .append(",\"markSpot\":").append(markSpot).append(",\"scaleBar\":").append(scaleBar)
@@ -602,12 +665,17 @@ final class Thermal {
         regionsJson(b);
         b.append(",\"building\":{\"on\":").append(buildingOn);
         f(b, ",\"airC\":", airC, 1); f(b, ",\"rh\":", rh, 0); f(b, ",\"outC\":", outC, 1);
-        f(b, ",\"dewC\":", dewC, 2); f(b, ",\"moldC\":", moldC, 2);
+        f(b, ",\"dewC\":", dewC, 2); f(b, ",\"moldC\":", moldC, 2); f(b, ",\"watchC\":", watchC, 2);
         b.append(",\"fRsiMin\":"); Fmt.fixedOrNull(b, fRsiMin, 3);
         b.append(",\"fRsiReq\":"); Fmt.fixedOrNull(b, fRsiReq, 3);
         b.append(",\"valid\":").append(envelopeValid);
-        f(b, ",\"dewShare\":", dewShare, 4); f(b, ",\"moldShare\":", moldShare, 4);
-        b.append("},\"electrical\":{\"on\":").append(elecOn).append(",\"vsAmbient\":").append(elecVsAmbient).append('}');
+        f(b, ",\"dewShare\":", dewShare, 4); f(b, ",\"moldShare\":", moldShare, 4); f(b, ",\"watchShare\":", watchShare, 4);
+        b.append(",\"coldRh\":"); Fmt.fixedOrNull(b, coldRh, 1);
+        b.append(",\"dewMargin\":"); Fmt.fixedOrNull(b, dewMargin, 2);
+        b.append(",\"spotRh\":"); Fmt.fixedOrNull(b, spotRh, 1);
+        b.append("},\"electrical\":{\"on\":").append(elecOn).append(",\"vsAmbient\":").append(elecVsAmbient);
+        f(b, ",\"load\":", loadPct, 1);
+        b.append('}');
         f(b, ",\"rate\":", rate, 2); f(b, ",\"rateAlarm\":", rateAlarm, 1);
         return b.append(",\"rateHigh\":").append(rateHigh);
     }
@@ -625,8 +693,9 @@ final class Thermal {
             if (st != null) {
                 f(b, ",\"min\":", st[0], 2); f(b, ",\"max\":", st[1], 2); f(b, ",\"avg\":", st[2], 2);
                 if (!Float.isNaN(st[3])) f(b, ",\"fRsi\":", st[3], 3);
+                if (!Float.isNaN(st[6])) f(b, ",\"rh\":", st[6], 1);
                 if (st[5] >= 0) {
-                    f(b, ",\"dT\":", st[4], 2);
+                    f(b, ",\"dT\":", st[4], 2); f(b, ",\"dTload\":", st[7], 2);
                     b.append(",\"severity\":").append((int) st[5]).append(",\"severityText\":\"").append(Pro.SEVERITY[(int) st[5]]).append('"');
                 }
             }
@@ -642,6 +711,10 @@ final class Thermal {
     private static final int[] LAVA = {0x000000, 0x2b0f54, 0x7a1c6b, 0xc8323c, 0xf5751a, 0xfbd23c, 0xffffff};
     private static final int[] ARCTIC = {0x000010, 0x0b2a6f, 0x1f6fbf, 0x5fc8e8, 0xd9f6ff, 0xffd27a, 0xff7a1a};
     private static final int[] MEDICAL = {0x000000, 0x0000aa, 0x00aaaa, 0x00aa00, 0xaaaa00, 0xaa0000, 0xffffff};
+    private static final int[][] LUTS = {lut(IRON), lut(RAINBOW), lut(new int[]{0x000000, 0xffffff}), lut(new int[]{0xffffff, 0x000000}),
+            lut(LAVA), lut(ARCTIC), lut(MEDICAL), redHot()};
+    /** Building diagnostics shows the image in grey: the only colors on it are the risks. */
+    private static final int[] PLASTER = lut(new int[]{0x24282b, 0xdde1e3});
 
     /** Grayscale with the top 15% in red: hot spots stand out on a neutral image. */
     private static int[] redHot() {

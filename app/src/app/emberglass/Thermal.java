@@ -33,22 +33,8 @@ final class Thermal {
     volatile int displayRot = 0;
     volatile boolean mirror = false;   // for a camera facing the user
 
-    /** Optical inversion for the internal lens dust speck at raw sensor (173.5, 57.5). */
-    private static final float DUST_X0 = 173.5f, DUST_Y0 = 57.5f, DUST_SIGMA = 7.25f, DUST_AMP = 0.02123f, DUST_LENS_C = 33.8f;
-    private final float[] dustAlpha = new float[W * H];
+    private final float[] dustAlpha = Dust.alpha(W, H);
     volatile boolean dustFix = true;
-
-    {
-        float inv2s2 = 1f / (2f * DUST_SIGMA * DUST_SIGMA);
-        for (int y = 0; y < H; y++) {
-            float dy = y - DUST_Y0;
-            for (int x = 0; x < W; x++) {
-                float dx = x - DUST_X0;
-                float a = (float) (DUST_AMP * Math.exp(-(dx * dx + dy * dy) * inv2s2));
-                dustAlpha[y * W + x] = a > 1e-4f ? a : 0f;
-            }
-        }
-    }
 
     int quarter() { return rotFor[displayRot & 3] & 3; }
     int outW() { return quarter() % 2 == 0 ? W : H; }
@@ -297,7 +283,7 @@ final class Thermal {
             float c = (raw[i] & 0xffff) / 64f - 273.15f;
             if (fixDust) {
                 float ad = dustAlpha[i];
-                if (ad > 0f) c = (c - ad * DUST_LENS_C) / (1f - ad);
+                if (ad != 0f) c = Dust.fix(c, ad);
             }
             // temporal smoothing, but follow real changes (> 1 C) immediately
             t[i] = reset || a == 0 || Math.abs(c - t[i]) > 1f ? c : a * t[i] + (1 - a) * c;
